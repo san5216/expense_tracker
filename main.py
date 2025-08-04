@@ -1,13 +1,15 @@
 import json
 from argparse import ArgumentParser
 from datetime import datetime
-from dateutil import parser
+from dateutil import parser as d_parser
 from pathlib import Path
 
-def main():
+from rich.console import Console
+from rich.table import Table
 
+
+def main():
     expenses = load_expenses()
-    # print(tasks)
 
     parser = ArgumentParser(prog="expense-tracker", description="Track personal expenses")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
@@ -28,7 +30,6 @@ def main():
     parser_summary.add_argument("--month", type=int, help="Show summary for specific month")
     parser_summary.set_defaults(func=summarize_expenses)
 
-
     # Delete an expense
     parser_delete = subparsers.add_parser(name="delete", help="Delete an expense")
     parser_delete.add_argument("--id", type=int, help="ID of expense to delete")
@@ -38,18 +39,11 @@ def main():
     args.func(args, expenses)
 
 
-
-
 def add_expense(expense_args, expenses):
-
-    expense_description = ""
-    expense_amount = 0.0
-    expense_date = None
-
     next_id = max((expense["id"] for expense in expenses["expenses"]), default=0) + 1
 
     if expense_args.date:
-        expense_date = parser.parse(expense_args.date)
+        expense_date = d_parser.parse(expense_args.date)
     else:
         expense_date = datetime.today()
 
@@ -67,14 +61,48 @@ def add_expense(expense_args, expenses):
 
     print(f"Expense added successfully (ID: {next_id})")
 
+
 def delete_expense(expense_args, expenses):
-    ...
+    found = False
+    for i, expense in enumerate(expenses.get("expenses", [])):
+        if expense_args.id == expense["id"]:
+            del expenses["expenses"][i]
+
+            with open("expenses.json", "w") as f:
+                json.dump(expenses, f, indent=2)
+
+            print("Expense deleted successfully")
+
+            found = True
+
+    if not found:
+        print(f"No expense with ID {expense_args.id} exists")
+
 
 def list_expenses(expense_args, expenses):
-    ...
+
+    table = Table(box=None)
+
+    table.add_column("ID")
+    table.add_column("Date")
+    table.add_column("Description")
+    table.add_column("Amount")
+
+    for expense in expenses.get("expenses", []):
+
+        expense_id = str(expense["id"])
+        expense_date = expense["date"]
+        expense_description = expense["description"]
+        expense_amount = str(expense["amount"])
+
+        table.add_row(expense_id, expense_date, expense_description, expense_amount)
+
+    console = Console()
+    console.print(table)
 
 def summarize_expenses(expense_args, expenses):
     ...
+
 
 def load_expenses():
     """Load expenses from json file. Creates expense file if it doesn't exist"""
@@ -93,6 +121,5 @@ def load_expenses():
         return {"expenses": []}
 
 
-
-if __name__=="__main__":
+if __name__ == "__main__":
     main()
