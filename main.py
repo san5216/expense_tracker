@@ -1,9 +1,10 @@
+import calendar
 import json
 from argparse import ArgumentParser
 from datetime import datetime
-from dateutil import parser as d_parser
 from pathlib import Path
 
+from dateutil import parser as d_parser
 from rich.console import Console
 from rich.table import Table
 
@@ -11,6 +12,7 @@ from rich.table import Table
 def main():
     expenses = load_expenses()
 
+    # Create arguments
     parser = ArgumentParser(prog="expense-tracker", description="Track personal expenses")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
@@ -39,7 +41,8 @@ def main():
     args.func(args, expenses)
 
 
-def add_expense(expense_args, expenses):
+def add_expense(expense_args, expenses) -> None:
+    """Add a new expense"""
     next_id = max((expense["id"] for expense in expenses["expenses"]), default=0) + 1
 
     if expense_args.date:
@@ -62,7 +65,8 @@ def add_expense(expense_args, expenses):
     print(f"Expense added successfully (ID: {next_id})")
 
 
-def delete_expense(expense_args, expenses):
+def delete_expense(expense_args, expenses) -> None:
+    """Delete an expense"""
     found = False
     for i, expense in enumerate(expenses.get("expenses", [])):
         if expense_args.id == expense["id"]:
@@ -79,7 +83,8 @@ def delete_expense(expense_args, expenses):
         print(f"No expense with ID {expense_args.id} exists")
 
 
-def list_expenses(expense_args, expenses):
+def list_expenses(expense_args, expenses) -> None:
+    """List all expenses"""
 
     table = Table(box=None)
 
@@ -100,9 +105,23 @@ def list_expenses(expense_args, expenses):
     console = Console()
     console.print(table)
 
-def summarize_expenses(expense_args, expenses):
-    ...
+def summarize_expenses(expense_args, expenses) -> None:
+    """Display total of all expenses in a given month.  If no month provided, displays total of all expenses"""
 
+    expense_total = 0
+
+    if expense_args.month:
+        for expense in expenses.get("expenses", []):
+            if expense["date"] == expense_args.month:
+                expense_total += expense["amount"]
+    else:
+        for expense in expenses.get("expenses", []):
+            expense_total += expense["amount"]
+
+    if expense_args.month:
+        print(f"Total expenses for {calendar.month_name[expense_args.month]}: ${expense_total}")
+    else:
+        print(f"Total expenses: ${expense_total}")
 
 def load_expenses():
     """Load expenses from json file. Creates expense file if it doesn't exist"""
