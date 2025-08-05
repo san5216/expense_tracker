@@ -1,9 +1,10 @@
 import calendar
-import json
+import sqlite3
 
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from dateutil import parser as d_parser
 from rich.console import Console
@@ -12,48 +13,49 @@ from rich.table import Table
 
 class ExpenseTracker:
 
-    def __init__(self, data_file: str = "expenses.json"):
-        self.data_file = Path(data_file)
+    def __init__(self, db_file: str = "expenses.db"):
+        self.data_file = Path(db_file)
         self.console = Console()
+        self._init_database()
 
-    def load_expenses(self) -> Dict:
-        """Load expenses from json file.  Create file if it doesn't exist"""
+    def _init_database(self) -> None:
+        """Initialize the database with the required tables"""
+        with self._get_db_connection() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS expenses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    description TEXT NOT NULL,
+                    amount REAL NOT NULL CHECK(amount > 0),
+                    date DATE NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        if not self.data_file.exists():
-            initial_data = {"expenses": []}
-            self._save_expenses(initial_data)
-            return initial_data
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(date)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_expenses_amount ON expenses(amount)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_expenses_created_at ON expenses(created_at)")
+
+            conn.commit()
+
+    @contextmanager
+    def _get_db_connection(self):
+        """Context manager for database connections"""
+        conn = None
 
         try:
-            with open(self.data_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except(json.JSONDecodeError, FileNotFoundError) as e:
-            self.console.print(f"[red]Error loading expenses: {e}[/red]")
-            return {"expenses": []}
+            conn = sqlite3.connect(self.data_file)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            yield conn
+        except sqlite3.Error as e:
+            if conn:
+                conn.rollback()
+            self.console.print(f"[red]Database error: {e}[/red]")
+        finally:
+            if conn:
+                conn.close()
 
-    def _save_expenses(self, expenses: Dict) -> bool:
-        """Save expenses to file"""
-        try:
-            with open(self.data_file, "w", encoding="utf-8") as f:
-                json.dump(expenses, f, indent=2, ensure_ascii=False)
-            return True
-        except IOError as e:
-            self.console.print(f"[red]Error saving expenses: {e}[/red]")
-            return False
-
-    def _get_next_id(self, expenses: Dict) -> int:
-        """Get next available ID"""
-        if not expenses["expenses"]:
-            return 1
-        else:
-            return max((expense["id"] for expense in expenses["expenses"]), default=0) + 1
-
-    def _find_expense_by_id(self, expenses: Dict, expense_id: int) -> Optional[int]:
-        """Find expense index by ID"""
-        for i, expense in enumerate(expenses["expenses"]):
-            if expense["id"] == expense_id:
-                return i
-        return None
 
     def add_expense(self, description: str, amount: float, date_str: Optional[str] = None) -> bool:
         """Add a new expense"""
@@ -64,102 +66,147 @@ class ExpenseTracker:
 
         try:
             if date_str:
-                expense_date = d_parser.parse(date_str)
+                expense_date = d_parser.parse(date_str).date()
             else:
-                expense_date = datetime.today()
+                expense_date = datetime.today().date()
         except ValueError as e:
             self.console.print(f"[red]Error parsing date: {e}[/red]")
             return False
 
-        expenses = self.load_expenses()
-        next_id = self._get_next_id(expenses, )
+        try:
+            with self._get_db_connection() as conn:
+                cursor = conn.execute(
+                    "INSERT INTO expenses (description, amount, date) VALUES (?, ?, ?)",
+                    (description.strip(), round(amount, 2), expense_date)
+                )
+                expense_id = cursor.lastrowid
+                conn.commit()
 
-        expense = {
-            "id": next_id,
-            "description": description.strip(),
-            "amount": round(amount, 2),
-            "date": expense_date.strftime("%Y-%m-%d")
-        }
-
-        expenses["expenses"].append(expense)
-
-        if self._save_expenses(expenses):
-            self.console.print(f"[green]Expense added successfully (ID: {next_id})[/green]")
+            self.console.print(f"[green]Expense added successfully (ID {expense_id})[/green]")
             return True
-        return False
+        except sqlite3.Error:
+            self.console.print(f"[red]Error adding expense: {e}[/red]")
+
 
     def delete_expense(self, expense_id: int) -> bool:
-        """Delete an expense"""
-        expenses = self.load_expenses()
-        expense_index = self._find_expense_by_id(expenses, expense_id)
+        """Delete an expense by ID"""
 
-        if expense_index is not None:
-            deleted_expense = expenses["expenses"].pop(expense_index)
-            if self._save_expenses(expenses):
-                self.console.print(f"[green]Expense '{deleted_expense["description"]}' deleted successfully[/green]")
+        try:
+            with self._get_db_connection() as conn:
+                cursor = conn.execute(
+                    "SELECT description FROM expenses WHERE id = ?", (expense_id,)
+                )
+                expense = cursor.fetchone()
+
+                if not expense:
+                    self.console.print(f"[red]No expense with ID {expense_id} exists[/red]")
+                    return False
+
+                conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
+                conn.commit()
+
+                self.console.print(f"[green]Expense '{expense["description"]}' deleted successfully[/green]")
                 return True
-        else:
-            self.console.print(f"[red]No expense with ID {expense_id} exists[/red]")
-        return False
+
+        except sqlite3.Error as e:
+            self.console.print(f"[red]Error deleting expense: {e}[/red]")
+            return False
+
 
     def list_expenses(self) -> None:
         """List all expenses"""
-        expenses = self.load_expenses()
 
-        if not expenses["expenses"]:
-            self.console.print("[yellow]No expenses found[/yellow]")
-            return
+        try:
+            with self._get_db_connection() as conn:
+                cursor = conn.execute("SELECT id, description, amount, date FROM expenses")
+                expenses = cursor.fetchall()
 
-        table = Table(box=None)
+                if not expenses:
+                    self.console.print("[yellow]No expenses found[/yellow]")
+                    return
 
-        table.add_column("ID", no_wrap=True)
-        table.add_column("Date")
-        table.add_column("Description")
-        table.add_column("Amount", justify="right")
 
-        for expense in expenses.get("expenses", []):
-            expense_id = str(expense["id"])
-            expense_date = expense["date"]
-            expense_description = expense["description"]
-            expense_amount = str(expense["amount"])
+                table = Table(box=None)
 
-            table.add_row(expense_id, expense_date, expense_description, expense_amount)
+                table.add_column("ID", no_wrap=True)
+                table.add_column("Date")
+                table.add_column("Description")
+                table.add_column("Amount", justify="right")
 
-        self.console.print(table)
+                for expense in expenses:
+                    table.add_row(
+                        str(expense["id"]),
+                        expense["date"],
+                        expense["description"],
+                        f"{expense["amount"]:.2f}"
+                    )
+
+                self.console.print(table)
+
+        except sqlite3.Error as e:
+            self.console.print(f"[red]Error listing expenses: {e}[/red]")
 
     def summarize_expenses(self, month: Optional[int] = None, year: Optional[int] = None) -> None:
         """Display summary of expenses"""
-        expenses = self.load_expenses()
 
-        if not expenses["expenses"]:
-            self.console.print("[yellow]No expenses found[/yellow]")
-            return
+        where_conditions = []
+        params = []
 
-        total = 0
-        filtered_expenses = []
+        if month:
+            where_conditions.append("strftime('%m', date) = ?")
+            params.append(f"{month:02d}")
 
-        for expense in expenses["expenses"]:
-            expense_date = datetime.strptime(expense["date"], "%Y-%m-%d")
+        if year:
+            where_conditions.append("strftime('%Y', date) = ?")
+            params.append(str(year))
 
-            include_expense = True
-            if month and expense_date.month != month:
-                include_expense = False
-            if year and expense_date.year != year:
-                include_expense = False
+        where_clause = " AND ".join(where_conditions)
 
-            if include_expense:
-                total += expense["amount"]
-                filtered_expenses.append(expense)
+        if where_clause:
+            where_clause = "WHERE " + where_clause
 
-        if month and year:
-            period = f"{calendar.month_name[month]} {year}"
-        elif month:
-            period = calendar.month_name[month]
-        elif year:
-            period = str(year)
-        else:
-            period = "all time"
+        try:
+            with self._get_db_connection() as conn:
+                summary_query = f"""
+                    SELECT
+                        COUNT(*) as count,
+                        SUM(amount) as total
+                    FROM expenses {where_clause}
+                """
 
-        self.console.print(f"[bold]Summary for {period}:[/bold]")
-        self.console.print(f"Total expenses: [green]${total:.2f}[/green]")
+                cursor = conn.execute(summary_query, params)
+                summary = cursor.fetchone()
+
+                monthly_query = f"""
+                    SELECT 
+                        strftime('%Y-%m', date) as month,
+                        COUNT(*) as count,
+                        SUM(amount) as total
+                    FROM expenses {where_clause}
+                    GROUP BY strftime('%Y-%m', date)
+                    ORDER BY month DESC
+                """
+
+                cursor = conn.execute(monthly_query, params)
+                monthly_data = cursor.fetchall()
+
+                if summary['count'] == 0:
+                    self.console.print("[yellow]No expenses found for these dates[/yellow]")
+                    return
+
+                period_desc = []
+                if month:
+                    period_desc.append(calendar.month_name[month])
+                if year:
+                    period_desc.append(str(year))
+
+                period = " ".join(period_desc) if period_desc else "all time"
+
+                self.console.print(f"[bold]Summary for {period}:[/bold]")
+                self.console.print(f"Total expenses: [green]${summary["total"]:.2f}[/green]")
+
+
+        except sqlite3.Error as e:
+            self.console.print(f"[red]Error generating summary: {e}[/red]")
+
 
